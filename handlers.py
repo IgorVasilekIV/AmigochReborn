@@ -1,6 +1,5 @@
 from aiogram import types, Router, Bot
 from aiogram.filters import Command, CommandObject
-import json
 import os
 import sys
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -13,11 +12,12 @@ import datetime
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from database import Database
-from openai import OpenAI, OpenAIError
+from openai import OpenAI, OpenAIError, BadRequestError
 import base64
 import io
 import aiohttp
 import urllib.parse
+import subprocess
 
 class UserMode(StatesGroup):
     ai = State()
@@ -46,9 +46,8 @@ with open("prompt.txt", "r", encoding="utf-8") as f:
 
 db = Database('memory.db')
 
-# я, саня, саша 
-master = [1078401181, 8386113624, 5802369201]
-
+raw_ids = os.getenv("MASTER_IDS", "")
+masters = [int(id_strip) for id_strip in raw_ids.split(",") if id_strip.strip()]
 
 # ===|Copilot interaction|===
 async def ask_copilot(chat_id: int, user_message: str, image_data: str = None):
@@ -88,7 +87,16 @@ async def ask_copilot(chat_id: int, user_message: str, image_data: str = None):
         await asyncio.to_thread(db.add_message, chat_id, "assistant", reply_content)
         return reply_content
         
-    except OpenAIError as e:
+    except BadRequestError as e:
+        if e.code == 'content_filter':
+            logger.warning(f"Azure Content Filter triggered for {chat_id}. Sending error to owner.")
+            await bot.send_message(masters[0], f"<a href='tg://emoji?id=5938215362473496448'>🚫</a> Content filter triggered for user {chat_id}.\n\nMessage:<blockquote expandable>{user_message}</blockquote>", parse_mode="HTML")
+            return "🚫 <b>Запрос отклонен системой безопасности ИИ.</b>\n\nПожалуйста, переформулируйте ваш вопрос."
+        else:
+            logger.exception(f"Bad Request Error for {chat_id}: {e}")
+            return f"<a href='tg://emoji?id=5872829476143894491'>🐛</a> <b>Ошибка запроса (400)</b>\n\n<blockquote expandable><code>{e}</code></blockquote>"
+        
+    except OpenAIError as e:        
         logger.exception(f"OpenAI/Copilot API Error for {chat_id}: {e}")
         return f"<a href='tg://emoji?id=5872829476143894491'>🐛</a> <b>Критическая ошибка в ИИ, сообщите о ней администрации</b> (/admins)\n\n<blockquote expandable><code>{e}</code></blockquote>"
 
@@ -101,7 +109,7 @@ async def ask_copilot(chat_id: int, user_message: str, image_data: str = None):
 @router.message(Command("start")) 
 async def start(message: types.Message, state: FSMContext):
     u = utils.user(message)
-    if u.id in master:
+    if u.id in masters:
         logger.debug(f"One of admins ({u.username}) started the bot. (start command)")
         await message.answer(f"Hi <a href='tg://user?id={u.id}'>{u.first_name}</a> [{u.username}]! This is a test bot", parse_mode="HTML")
         await asyncio.sleep(0.5)
@@ -123,12 +131,13 @@ async def clear(message: types.Message):
 @router.message(Command("stop"))
 async def stop(message: types.Message):
     u = utils.user(message)
-    if u.id == master[0]:
+    if u.id == masters[0]:
         logger.debug(f"You ({u.username}) stopped the bot. (stop command)")
         await message.answer("<a href='tg://emoji?id=5879995903955179148'>🛑</a> Bot stopped.\n\n<b>Check the panel</b>", parse_mode="HTML")
 
         await bot.session.close()
         os._exit(0)
+        db.connection.close()
     else:
         logger.critical(f"@{u.username} / {u.id} tried to stop the bot without permission.")
         await message.reply("You don't have permission to use this command.")
@@ -137,7 +146,7 @@ async def stop(message: types.Message):
 @router.message(Command("ap"))
 async def ap(message: types.Message):
     u = utils.user(message)
-    if u.id in master:
+    if u.id in masters:
         logger.debug(f"You ({u.username}) opened the admin panel.")
         
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -154,7 +163,8 @@ async def ap(message: types.Message):
             [
                 InlineKeyboardButton(text="📂 Logs", callback_data="ap_logs"),
                 InlineKeyboardButton(text="🛑 Stop Bot", callback_data="ap_stop"),
-                InlineKeyboardButton(text="🔄️ Restart Bot", callback_data="ap_restart")
+                InlineKeyboardButton(text="🔄️ Restart Bot", callback_data="ap_restart"),
+                InlineKeyboardButton(text="⚙️ Update Bot", callback_data="ap_update_bot")
             ]
         ])
 
@@ -355,7 +365,7 @@ async def restart(message: types.Message):
     await message.answer("<a href='tg://emoji?id=5877410604225924969'>🔄</a> Restarting bot...", parse_mode="HTML")
     logger.debug(f"{utils.user(message).username} restarted the bot.")
     await bot.session.close()
-    db.close()
+    db.connection.close()
     os.execl(sys.executable, sys.executable, "-m", "start")
 
 
@@ -411,8 +421,8 @@ async def chat(message: types.Message, state: FSMContext):
             ]
         ])
 
-        logger.debug(f"Forwarding feedback from {u.id} to master {master[0]} (callback buttons set)")
-        await bot.send_message(master[0], fb_text, parse_mode="HTML", reply_markup=keyboard)
+        logger.debug(f"Forwarding feedback from {u.id} to master {masters[0]} (callback buttons set)")
+        await bot.send_message(masters[0], fb_text, parse_mode="HTML", reply_markup=keyboard)
         await state.clear()
         return await message.reply("Сообщение было отправлено.", parse_mode="HTML")
 
@@ -472,7 +482,7 @@ async def ap_callbacks(callback: types.CallbackQuery):
         await callback.answer()
         logger.debug(f"{user.username} stopped the bot.")
         await bot.session.close()
-        db.close()
+        db.connection.close()
         os._exit(0)
     
     elif action == "restart":
@@ -480,5 +490,38 @@ async def ap_callbacks(callback: types.CallbackQuery):
         await callback.answer()
         logger.debug(f"{user.username} restarted the bot.")
         await bot.session.close()
-        db.close()
+        db.connection.close()
         os.execl(sys.executable, sys.executable, "-m", "start")
+
+    elif action == "update_bot":
+        await callback.message.answer("<a href='tg://emoji?id=6021582331251268218'>⚙️</a> Updating bot...", parse_mode="HTML")
+        await callback.answer()
+        logger.debug(f"@{user.username} is updating the bot.")
+        
+        try:
+            process = subprocess.run(["git", "pull"], check=True, capture_output=True, text=True, encoding='utf-8')
+            logger.info(f"Git pull successful. Output:\n{process.stdout}")
+            await callback.message.answer("Bot updated successfully. Restarting...", parse_mode="HTML")
+
+            await callback.message.answer("📦 Проверяю и устанавливаю зависимости...", parse_mode="HTML")
+            pip_process = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+                check=True, capture_output=True, text=True
+            )
+            logger.info(f"Pip install output: {pip_process.stdout}")
+
+            await callback.message.answer("✅ Обновление успешно. Перезапускаюсь...", parse_mode="HTML")
+
+            await bot.session.close()
+            db.connection.close()
+
+            os.execl(sys.executable, sys.executable, "-m", "start")
+
+        except subprocess.CalledProcessError as e:
+            err_msg = e.stderr or e.stdout
+            logger.error(f"Update failed: {err_msg}")
+            await callback.message.answer(f"❌ Ошибка обновления:\n<code>{err_msg[-1000:]}</code>", parse_mode="HTML")
+        
+        except Exception as e:
+            logger.exception("Critical update error")
+            await callback.message.answer(f"❌ Неизвестная ошибка: {e}", parse_mode="HTML")

@@ -69,12 +69,13 @@ cd AmigochReborn
 pip install -r requirements.txt
 ```
 
-#### 3. **Перенеси ключи**
+#### 3. **Перенеси ключи и добавь админов**
 Переименуй `env-example` → `.env` и заполни:
 
 ```
 BOT_TOKEN=YOUR_BOT_TOKEN_HERE
 COPILOT_API_KEY=YOUR_GITHUB_KEY_HERE
+MASTER_IDS=12345678,87654321...
 ```
 
 ###### **Где взять ключи:**
@@ -83,7 +84,8 @@ COPILOT_API_KEY=YOUR_GITHUB_KEY_HERE
 
 - **COPILOT_API_KEY** → Создай ключ на [GithubPAT](https://github.com/settings/personal-access-tokens), `Generate new token`. Вводим любое название ключа. В `Expiration` ставьте удобную себе дату когда у ключа закончится срок действия, либо навсегда но это не безопасно. В `Permissions` ищите `Copilot Requests`
 
-#### 4. **Запусти бот**
+
+#### 4. **Запусти бота**
 ```bash
 python -m start
 ```
